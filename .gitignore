@@ -1,0 +1,13 @@
+# Local job output, experiment records, and reports.
+/jobs/
+/experiments/
+/leaderboards/
+/hle_diamond/config.local.json
+/bundles/
+
+# Local source checkouts and downloaded archives.
+/.vendor-cache/
+
+# Python caches and environments of the repository's own code.
+__pycache__/
+/.venv/
