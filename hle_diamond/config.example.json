@@ -76,7 +76,8 @@
   },
   "optimizer": {
     "iterations": 1,
-    "timeout": 3600,
+    "workers": 10,
+    "request_timeout": 2400,
     "toolkit_checkout": "../.vendor-cache/penguin-harness-rsi-platform",
     "rsiagent_checkout": "../.vendor-cache/rsiagent-rsi-toolkit",
     "rsiagent_revision": "5875050de89b97367da2cb26e24552c0a536f27f",

@@ -5,8 +5,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from hle_diamond.optimizer.engine import HEADLESS_CLI, PENGUIN_ADAPTER, _copy_redacted, _workspace_mounts
+from hle_diamond.config import Profile
+from hle_diamond.optimizer.engine import (HEADLESS_CLI, PENGUIN_ADAPTER, _copy_redacted, _workspace_mounts,
+                                         request_timeout, run_penguin)
 
 
 class PenguinLauncherTest(unittest.TestCase):
@@ -31,6 +34,41 @@ class PenguinLauncherTest(unittest.TestCase):
             ordinary = subprocess.run(["bash", wrapper, "status"], env=env, input="one\ntwo\n",
                                       capture_output=True, text=True, timeout=5)
             self.assertEqual((ordinary.stdout, ordinary.returncode), ("status\none two\n", 7))
+
+    def test_no_optimizer_session_deadline_even_with_legacy_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "SKILL.md").write_text("Fixture")
+            model = {"protocol": "openai-responses", "model": "fixture", "base_url": "https://example.invalid"}
+            settings = {"timeout": 1, "request_timeout": 37}
+
+            def docker(command, **kwargs):
+                if command[:2] == ["docker", "run"]:
+                    self.assertIsNone(kwargs.get("timeout"))
+                    self.assertEqual([arg for arg in command if arg.startswith("PB_TIMEOUT=")], ["PB_TIMEOUT="])
+                    logs = next(arg.split(":")[0] for arg in command if arg.endswith(":/logs:rw"))
+                    (Path(logs) / "penguin-outcome.json").write_text('{"status":"completed"}')
+                else:
+                    self.assertEqual(command[:2], ["docker", "rm"])
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch("hle_diamond.optimizer.engine._image_id", return_value="image"), \
+                    patch("hle_diamond.egress.ModelRelay") as relay, \
+                    patch("hle_diamond.optimizer.engine.subprocess.run", side_effect=docker):
+                instance = relay.return_value.__enter__.return_value
+                instance.profile = Profile(model, "fixture-key")
+                instance.receipts = [{"status": 200}]
+                run_penguin(workspace=root, toolkit=root, socket_directory=root, model=model,
+                            settings=settings, prompt="fixture", output=root / "result")
+                self.assertEqual(relay.call_args.args[2], 37)
+            runtime = json.loads((root / "result/penguin-logs/runtime.json").read_text())
+            self.assertIsNone(runtime["session_timeout"])
+            self.assertEqual(runtime["request_timeout"], 37)
+        for old in (None, 0, 1, 3600):
+            self.assertEqual(request_timeout({"timeout": old}), 2400)
+        for invalid in (True, 0, -1, None, "30"):
+            with self.assertRaises(ValueError):
+                request_timeout({"request_timeout": invalid})
 
     def test_training_inputs_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:

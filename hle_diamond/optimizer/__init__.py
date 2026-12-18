@@ -55,7 +55,7 @@ def stage_toolkit(checkout, method, revision, destination):
     return hashes
 
 
-def make_brief(method, slot, iterations, mode="state"):
+def make_brief(method, slot, iterations, mode="state", workers=1):
     guide = "/toolkit/SKILL.md" if method == "rsiagent" else "/toolkit/references/training.md"
     source = " --source /work/source" if mode == "source" else ""
     validate = ("Always remeasure the complete train set after deep practice." if method == "rsiagent"
@@ -90,10 +90,16 @@ IDs, parameters and paths. Current and candidate solving belongs to the
 configured Target CLI. To make a new measurement dispatch this command with
 Penguin's shell tool and wait for completion:
 
-    python3 /opt/target-rollout.py rollout --state /work/candidate{source} --id TRAIN_ID --out /work/run-001.json
+    python3 /opt/target-rollout.py rollout --state /work/candidate{source} --ids /work/train-ids.json --out /work/run-001.json
 
-Use repeated --id arguments or --ids /work/train-ids.json (JSON array) for a
-batch. Each returned JSON has a host-issued receipt ID, candidate digest, and
+Group independent IDs for the SAME version and trial in one rollout. Use
+--ids with a JSON array or repeat --id for a subset. The host runs up to
+{workers} Target cases concurrently and returns rows in the requested order
+after the entire batch finishes. Keep adaptive steps, versions and repeated
+trials separate. Wait for the receipt before updating memory or selecting.
+A shell yield is normal during long measurements. Continue waiting on the
+same process_id with input_command. Do not dispatch duplicate measurements.
+Each returned JSON has a host-issued receipt ID, candidate digest, and
 rows with public train answers, solver trajectories, per-case 0/1 reward and
 known token usage. Submit each repeat of a multi-trial evaluation as a new
 batch command with a distinct --out path. The Target runner creates a fresh solving session and
@@ -232,6 +238,7 @@ def train(*, method, toolkit_checkout, model, target, baseline, initial_state, o
         "method": method, "optimizer_harness": "penguin", "target_harness": target,
         "harness_mode": mode, "model": optimizer_route, "target_model": target_route,
         "iterations": iterations, "parameters": parameters, "train_ids": ids,
+        "workers": settings.get("workers", 1),
         "initial_state_sha256": digest, "editable_skill": f"skills/{slot}",
         "initial_state": "/work/initial-state",
         "STATE": "/work/candidate", "OUT": "/work/records", "SKILL_DIR": "/toolkit",
@@ -248,7 +255,7 @@ def train(*, method, toolkit_checkout, model, target, baseline, initial_state, o
         spec.update(SOURCE="/work/source", initial_source="/work/initial-source", source_build=sources.initial)
     write_json(workspace / "training-request.json", spec)
     write_json(run / "request.json", spec)
-    brief = make_brief(method, slot, iterations, mode)
+    brief = make_brief(method, slot, iterations, mode, spec["workers"])
     (workspace / "benchmark-training.md").write_text(brief)
     (toolkit / "benchmark-training.md").write_text(brief)
     bridge = Bridge(run, initial, slot, method, ids, target, target_route["model"], parameters, iterations, rollout,

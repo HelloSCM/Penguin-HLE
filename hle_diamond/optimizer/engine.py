@@ -139,6 +139,14 @@ def _save_logs(logs: Path, destination: Path, secret: bytes) -> None:
             _copy_redacted(source, dest, secret)
 
 
+def request_timeout(settings):
+    """Socket timeout for the Optimizer model relay, independent of Task duration."""
+    seconds = settings.get("request_timeout", 40 * 60)
+    if type(seconds) is not int or seconds <= 0:
+        raise ValueError("optimizer.request_timeout must be a positive integer in seconds")
+    return seconds
+
+
 def run_penguin(*, workspace: Path, toolkit: Path, socket_directory: Path, model: dict,
                 settings: dict, prompt: str, output: Path) -> None:
     """Start one Penguin Session and return only after a completed optimizer task.
@@ -155,9 +163,7 @@ def run_penguin(*, workspace: Path, toolkit: Path, socket_directory: Path, model
     key = model.get("api_key") or (os.environ.get(key_env, "") if key_env else "")
     if key_env and not key:
         raise ValueError(f"Missing optimizer model credential in {key_env}")
-    timeout = settings.get("timeout", 3600)
-    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
-        raise ValueError("Optimizer timeout must be a positive integer in seconds")
+    relay_timeout = request_timeout(settings)
     image = settings.get("docker_image", DEFAULT_IMAGE)
     if not isinstance(image, str) or not image or image.startswith("-"):
         raise ValueError("Invalid optimizer Docker image")
@@ -176,7 +182,7 @@ def run_penguin(*, workspace: Path, toolkit: Path, socket_directory: Path, model
         relay_dir = private / "model-relay"
         relay_dir.mkdir()
         public_model = {k: v for k, v in model.items() if k not in ("api_key", "api_key_env")}
-        relay = services.enter_context(ModelRelay(relay_dir, Profile(public_model, key), timeout))
+        relay = services.enter_context(ModelRelay(relay_dir, Profile(public_model, key), relay_timeout))
         config = write_project_config(private / "model", relay.profile.public, relay.profile.key)
         instruction = private / "instruction.md"
         instruction.write_text(
@@ -224,7 +230,7 @@ def run_penguin(*, workspace: Path, toolkit: Path, socket_directory: Path, model
             "PB_PREFIX": "/tmp/hle-runtime", "PB_LOGS": "/logs",
             "PB_PROJECT": "default_project", "PB_AGENT": "default_agent",
             "PB_PROVIDER": model.get("provider") or "hle", "PB_MODEL": model["model"],
-            "PB_THINKING": model.get("thinking") or "", "PB_TIMEOUT": f"{timeout}s",
+            "PB_THINKING": model.get("thinking") or "", "PB_TIMEOUT": "",
             "PB_ABORT_WAIT": "15", "HLE_OPTIMIZER_SKILL": toolkit.name,
             "HLE_MODEL_RELAY_PORT": str(LOCAL_PORT),
         }
@@ -233,8 +239,9 @@ def run_penguin(*, workspace: Path, toolkit: Path, socket_directory: Path, model
         args.extend([image_id, "-c", BOOT])
         try:
             with (logs / "launcher.log").open("wb") as console:
-                run = subprocess.run(args, stdout=console, stderr=subprocess.STDOUT,
-                                     timeout=timeout + 150)
+                # Empty PB_TIMEOUT omits Penguin's --timeout. Do not terminate the
+                # container while the Optimizer is waiting for training rollouts.
+                run = subprocess.run(args, stdout=console, stderr=subprocess.STDOUT)
         finally:
             # Also terminate the server and its subagents after a host-side interrupt.
             subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=30)
@@ -246,6 +253,7 @@ def run_penguin(*, workspace: Path, toolkit: Path, socket_directory: Path, model
     outcome = json.loads(outcome_path.read_text()) if outcome_path.exists() else {}
     metadata = {
         "image": image, "image_id": image_id, "model": model["model"],
+        "request_timeout": relay_timeout, "session_timeout": None,
         "provider": env["PB_PROVIDER"], "protocol": model["protocol"],
         "thinking": model.get("thinking"),
         "network": "none", "egress_policy": "model-only",

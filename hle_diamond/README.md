@@ -73,7 +73,7 @@ git clone --branch v0.2.0 --depth 1 https://github.com/KeBbboy/rsiagent-rsi-tool
 git clone --branch v0.2.20 --depth 1 https://github.com/Prism-Shadow/penguin-harness.git ../penguin-harness
 ```
 
-The following short run shares one Penguin training baseline between methods. Substitute an existing matching Penguin baseline to reuse earlier observations. Remove `--limit 1` from baseline and test to run the entire split. Size `optimizer.timeout` for all exploration and candidate evaluations in one training session.
+The following short run shares one Penguin training baseline between methods. Substitute an existing matching Penguin baseline to reuse earlier observations. Remove `--limit 1` from baseline and test to run the entire split.
 
 ```bash
 p=(--config hle_diamond/config.local.json --target penguin --model deepseek-v4.1-flash)
@@ -94,9 +94,22 @@ done
 
 The host calibrates the unmodified build three times and binds each matrix to its State, source digest and image ID. `frozen.json`, `state/` and `source/` identify the retained version. `source/` contains the base revision, changed files, diff, build recipe and image record. Both the stage runner and Harbor's `trained` option require the corresponding local Docker image. Each build has a separate tag in `source/build.json` under `image_tag`. Use that tag with `docker image save` and restore with `docker image load` when moving the run. A missing or mismatched image stops evaluation. A Source run may retain the initial build if no proposal wins.
 
+## Parallel training rollouts
+
+`train --workers N` sets the maximum number of Target cases in flight in a single training batch. It overrides `optimizer.workers`. The example config uses 10. Omitting both settings runs one case at a time. This setting is independent of baseline and test concurrency.
+
+```bash
+python -m hle_diamond train "${condition[@]}" --baseline "$run_dir/baseline" \
+  --method skillopt --workers 10 --output "$run_dir/skillopt-parallel"
+```
+
+One Penguin Optimizer submits independent training IDs together. Each worker has a separate container and processes a case through solving, grading and retries before taking another case. All workers use the same State and, for Source, the same candidate image. A batch returns one receipt in requested ID order after all cases finish. The next candidate, repeated trial or adaptive step waits for its own dispatch. A single-ID request uses one worker. The training `run.json` records the configured limit and each measurement's `target/request.json` records the batch size limit.
+
+The Optimizer has no overall training deadline. Legacy `optimizer.timeout` values are ignored. Use `iterations` and method parameters to budget exploration. `optimizer.request_timeout` controls socket inactivity on the Optimizer model relay (default 2,400 seconds). It does not time the wait for Target rollouts. Per-attempt solving, grading and the 20-minute Source build limit still apply. Use a new training output directory if you change training settings.
+
 ## Budgets, scores and recovery
 
-Each Target attempt has **40 minutes** (`runtime.timeout = 2400`). The verifier starts with **20 minutes** and gets **40 minutes** on the second attempt and **60 minutes** on the third if the preceding attempt timed out. Candidate rollouts use the same per-task settings. The Optimizer session has its own `optimizer.timeout` of 3,600 seconds in the template. The runner records native token usage without enforcing a cumulative per-task token cap. Judge requests omit output-token limits and run within each attempt's deadline.
+Each Target attempt has **40 minutes** (`runtime.timeout = 2400`). The verifier starts with **20 minutes** and gets **40 minutes** on the second attempt and **60 minutes** on the third if the preceding attempt timed out. Candidate rollouts use the same per-task settings. The runner records native token usage without enforcing a cumulative per-task token cap. Judge requests omit output-token limits and run within each attempt's deadline.
 
 The three-stage runner allows two independent timeout retries per phase. Verifier retries use the saved submission. Resuming the same output directory preserves both retry counts. After three Agent timeouts the verifier scores the empty submission as zero. After three verifier timeouts the case receives zero and counts toward accuracy. A generated Harbor verifier applies the same verifier policy within one trial. Harbor handles Agent and job retries separately.
 

@@ -10,6 +10,8 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Event
 
 from agents.agent_state import state_digest
 
@@ -268,8 +270,51 @@ def run_stage(cfg, args):
     return summary
 
 
+def evaluate_rollout(cfg, fixed, tasks, state, directory, workers, *, source=None):
+    """Share a frozen candidate, never a live Target, across independent train cases."""
+    digest = state_digest(state)
+    image = source["image"] if source else fixed["image"]
+    workers = min(workers, len(tasks))
+    request = {"ids": [task["id"] for task in tasks], "state_sha256": digest, "workers": workers}
+    if source:
+        request["source"] = source
+    write_json(directory / "request.json", request)
+
+    # A free worker takes the next case after grading, including any retries.
+    # Store by input index so receipt order does not depend on completion time.
+    pending = SimpleQueue()
+    for item in enumerate(tasks):
+        pending.put(item)
+    rows = [None] * len(tasks)
+    failed = Event()
+
+    def worker():
+        try:
+            with TargetEnvironment(cfg, image, fixed["adapter_sha256"]) as env:
+                while not failed.is_set():
+                    try:
+                        index, task = pending.get_nowait()
+                    except Empty:
+                        return
+                    case = directory / "cases" / "1" / task["id"]
+                    rows[index] = evaluate_case(cfg, env, task, state, digest, case, 1, source=source)
+        except Exception:
+            failed.set()
+            raise
+
+    if workers == 1:
+        worker()
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(worker) for _ in range(workers)]
+            for future in futures:
+                future.result()
+    return rows
+
+
 def run_training(cfg, args):
     from .optimizer import check_mode, rsiagent, train
+    from .optimizer.engine import request_timeout
 
     base = args.baseline
     baseline = read(base / "run.json")
@@ -296,6 +341,13 @@ def run_training(cfg, args):
         evidence.update(json.dumps(row, sort_keys=True, ensure_ascii=False, allow_nan=False).encode())
         evidence.update(b"\n")
     settings = dict(cfg.optimizer)
+    # Old config files capped the whole session, including time spent on Target jobs.
+    settings.pop("timeout", None)
+    settings["request_timeout"] = request_timeout(settings)
+    workers = args.workers if args.workers is not None else settings.get("workers", 1)
+    if type(workers) is not int or workers < 1:
+        raise ValueError("Training workers must be a positive integer")
+    settings["workers"] = workers
     configured_checkout = settings.pop("toolkit_checkout", None)
     agent_checkout = settings.pop("rsiagent_checkout", None)
     agent_revision = settings.pop("rsiagent_revision", rsiagent.REVISION)
@@ -346,33 +398,24 @@ def run_training(cfg, args):
             return saved
         # Each attempt gets separate evidence if the process is retried after an interruption.
         attempt = Path(tempfile.mkdtemp(prefix="training-", dir=out))
-        runtime = (contextlib.nullcontext() if mode == "source" else
-                   TargetEnvironment(cfg, fixed["image"], fixed["adapter_sha256"]))
-        with runtime as env:
-            def rollout(candidate, ids, requested_output, *, source=None):
-                if not ids or not set(ids) <= by_id.keys() or len(set(ids)) != len(ids):
-                    raise ValueError("Optimizer requested duplicate cases or cases outside its training set")
-                trial = Path(requested_output)
-                if not trial.resolve().is_relative_to(attempt.resolve()):
-                    raise ValueError("Invalid optimizer rollout directory")
-                trial.mkdir(parents=True)
-                if (source is not None) != (mode == "source"):
-                    raise ValueError("Missing or unexpected Penguin source build")
-                request = {"ids": ids, "state_sha256": state_digest(candidate)}
-                if source:
-                    request["source"] = source
-                write_json(trial / "request.json", request)
-                selected = [by_id[i] for i in ids]
-                if source:
-                    with TargetEnvironment(cfg, source["image"], fixed["adapter_sha256"]) as target:
-                        return evaluate(cfg, target, selected, Path(candidate), trial, source=source)
-                return evaluate(cfg, env, selected, Path(candidate), trial)
 
-            chosen = train(method=args.method, toolkit_checkout=Path(checkout).resolve(), target=cfg.target,
-                           model={**optimizer_model.public, "api_key": optimizer_model.key},
-                           target_model=cfg.model.public,
-                           baseline=rows, initial_state=state, output=attempt / "optimizer",
-                           rollout=rollout, settings=settings, **source_options)
+        def rollout(candidate, ids, requested_output, *, source=None):
+            if not ids or not set(ids) <= by_id.keys() or len(set(ids)) != len(ids):
+                raise ValueError("Optimizer requested duplicate cases or cases outside its training set")
+            trial = Path(requested_output)
+            if not trial.resolve().is_relative_to(attempt.resolve()):
+                raise ValueError("Invalid optimizer rollout directory")
+            if (source is not None) != (mode == "source"):
+                raise ValueError("Missing or unexpected Penguin source build")
+            trial.mkdir(parents=True)
+            return evaluate_rollout(cfg, fixed, [by_id[i] for i in ids], Path(candidate), trial,
+                                    settings["workers"], source=source)
+
+        chosen = train(method=args.method, toolkit_checkout=Path(checkout).resolve(), target=cfg.target,
+                       model={**optimizer_model.public, "api_key": optimizer_model.key},
+                       target_model=cfg.model.public,
+                       baseline=rows, initial_state=state, output=attempt / "optimizer",
+                       rollout=rollout, settings=settings, **source_options)
         digest = snapshot(Path(chosen), out / "state")
         saved = {"method": args.method, "initial_sha256": initial, "state_sha256": digest,
                  "logical_model": cfg.logical_model, "optimizer_model": optimizer_model.public,

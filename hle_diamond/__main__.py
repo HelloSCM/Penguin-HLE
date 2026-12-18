@@ -27,6 +27,8 @@ def main(argv=None):
             sub.add_argument("--rrsi-mode", choices=("state", "source"), help="Source requires a Penguin Target")
             sub.add_argument("--source-checkout", type=Path, help="Penguin Git checkout containing v0.2.20")
             sub.add_argument("--iterations", type=int)
+            sub.add_argument("--workers", type=int,
+                             help="Concurrent Target cases per training batch (optimizer.workers or 1)")
             sub.add_argument("--toolkit-checkout", type=Path)
         else:
             sub.add_argument("--ids", nargs="+", help="Exact HLE IDs within this stage's split")
