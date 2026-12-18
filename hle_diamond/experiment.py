@@ -17,6 +17,7 @@ from .config import _path
 from .data.grade import (PROMPT_HASH, VERIFIER_TIMEOUT_MULTIPLIERS, grade_with_timeout,
                          record_verifier_timeout, verifier_attempt_timeouts)
 from .data.verify import task_verifier_timeout
+from .optimizer.source import frozen_image, inputs as source_inputs
 from .runtime import AGENTS, TargetEnvironment, adapter_digest, digest_file, image_id, public_file, task_directory, write_json
 
 MAX_AGENT_TIMEOUT_RETRIES = 2
@@ -124,10 +125,12 @@ def exhausted_verifier_timeout(row):
             and row.get("verifier_timeout_count", 0) >= len(VERIFIER_TIMEOUT_MULTIPLIERS))
 
 
-def evaluate_case(cfg, env, task, state, expected_state, case, repeat):
+def evaluate_case(cfg, env, task, state, expected_state, case, repeat, *, source=None):
     result = case / "result.json"
     grading = case / "verifier" / "grading.json"
     row = read(result) if result.exists() else None
+    if row and row.get("penguin_source") != source:
+        raise ValueError(f"Stored case has a different Penguin build: {case}")
     if row and (row["state_sha256"] != expected_state or row["id"] != task["id"]
                 or row["repeat"] != repeat or row["harness"] != cfg.target
                 or row["model"] != cfg.model.public["model"]):
@@ -143,6 +146,8 @@ def evaluate_case(cfg, env, task, state, expected_state, case, repeat):
             archive_attempt(case, result, grading)
         if not grade_empty and (not row or row["status"] not in ("completed", "grading_error")):
             row = env.run(task, state, expected_state)
+            if source:
+                row["penguin_source"] = source
             row["repeat"] = repeat
             timed_out = row.get("error_type") == "AgentTimeoutError"
             if agent_timeouts or timed_out:
@@ -184,14 +189,14 @@ def evaluate_case(cfg, env, task, state, expected_state, case, repeat):
     return row
 
 
-def evaluate(cfg, env, tasks, state, directory, repeat=1, *, scores_only=False):
+def evaluate(cfg, env, tasks, state, directory, repeat=1, *, scores_only=False, source=None):
     directory.mkdir(parents=True, exist_ok=True)
     expected_state = state_digest(state)
     records = []
     for rep in range(1, repeat + 1):
         for task in tasks:
             case = directory / "cases" / str(rep) / task["id"]
-            row = evaluate_case(cfg, env, task, state, expected_state, case, rep)
+            row = evaluate_case(cfg, env, task, state, expected_state, case, rep, source=source)
             records.append({k: row[k] for k in SCORE_FIELDS if k in row} if scores_only else row)
     return records
 
@@ -219,6 +224,7 @@ def run_stage(cfg, args):
     src = args.initial_state
     state_role = "initial"
     parent = None
+    target_image = fixed["image"]
     if args.trained:
         parent = read(args.trained / "frozen.json")
         if parent["fixed"] != fixed:
@@ -226,6 +232,7 @@ def run_stage(cfg, args):
         src = args.trained / "state"
         if state_digest(src) != parent["state_sha256"]:
             raise ValueError("Frozen State hash mismatch")
+        target_image = frozen_image(args.trained, parent)
         state_role = "frozen"
     output = args.output
     with locked_run(output):
@@ -238,13 +245,16 @@ def run_stage(cfg, args):
                 "ids": [t["id"] for t in tasks], "repeat": args.repeat}
         if parent:
             meta["optimizer_model"] = parent.get("optimizer_model", parent["fixed"]["model"])
+            if "source" in parent:
+                meta.update(harness_mode="source", source=parent["source"])
         require_match(output / "run.json", meta)
         snapshot(src, state)
         workers = min(args.workers, len(tasks))
 
         def evaluate_batch(batch):
-            with TargetEnvironment(cfg, fixed["image"], fixed["adapter_sha256"]) as env:
-                return evaluate(cfg, env, batch, state, output, args.repeat, scores_only=True)
+            with TargetEnvironment(cfg, target_image, fixed["adapter_sha256"]) as env:
+                return evaluate(cfg, env, batch, state, output, args.repeat,
+                                scores_only=True, source=meta.get("source"))
 
         if workers == 1:
             rows = evaluate_batch(tasks)
@@ -259,7 +269,7 @@ def run_stage(cfg, args):
 
 
 def run_training(cfg, args):
-    from .optimizer import train
+    from .optimizer import check_mode, rsiagent, train
 
     base = args.baseline
     baseline = read(base / "run.json")
@@ -287,6 +297,26 @@ def run_training(cfg, args):
         evidence.update(b"\n")
     settings = dict(cfg.optimizer)
     configured_checkout = settings.pop("toolkit_checkout", None)
+    agent_checkout = settings.pop("rsiagent_checkout", None)
+    agent_revision = settings.pop("rsiagent_revision", rsiagent.REVISION)
+    source_checkout = settings.pop("source_checkout", None)
+    default_mode = settings.pop("rrsi_mode", "state")
+    if args.method == "rsiagent":
+        configured_checkout = agent_checkout or Path(__file__).resolve().parents[1] / ".vendor-cache/rsiagent-rsi-toolkit"
+        settings["toolkit_revision"] = agent_revision
+    if args.method != "rrsi" and args.rrsi_mode:
+        raise ValueError("--rrsi-mode is only valid with --method rrsi")
+    mode = (args.rrsi_mode or default_mode) if args.method == "rrsi" else "state"
+    check_mode(args.method, mode, cfg.target)
+    if args.source_checkout and mode != "source":
+        raise ValueError("--source-checkout requires --rrsi-mode source")
+    source_options = {}
+    if mode == "source":
+        checkout_path = args.source_checkout or (
+            _path(source_checkout, cfg.config_dir) if source_checkout
+            else Path(__file__).resolve().parents[2] / "penguin-harness")
+        source_options = {"source_checkout": checkout_path, "target_image": fixed["image"]}
+        settings.update(rrsi_mode=mode, source_inputs=source_inputs(fixed["image"]))
     checkout = args.toolkit_checkout
     if checkout is None and configured_checkout:
         checkout = _path(configured_checkout, cfg.config_dir)
@@ -310,25 +340,39 @@ def run_training(cfg, args):
                 raise ValueError("Stored frozen artifact disagrees with this training run")
             if state_digest(out / "state") != saved["state_sha256"]:
                 raise ValueError("Stored frozen State changed")
+            if saved.get("harness_mode", "state") != mode:
+                raise ValueError("Frozen harness mode differs from this run")
+            frozen_image(out, saved)
             return saved
         # Each attempt gets separate evidence if the process is retried after an interruption.
         attempt = Path(tempfile.mkdtemp(prefix="training-", dir=out))
-        with TargetEnvironment(cfg, fixed["image"], fixed["adapter_sha256"]) as env:
-            def rollout(candidate, ids, requested_output):
+        runtime = (contextlib.nullcontext() if mode == "source" else
+                   TargetEnvironment(cfg, fixed["image"], fixed["adapter_sha256"]))
+        with runtime as env:
+            def rollout(candidate, ids, requested_output, *, source=None):
                 if not ids or not set(ids) <= by_id.keys() or len(set(ids)) != len(ids):
                     raise ValueError("Optimizer requested duplicate cases or cases outside its training set")
                 trial = Path(requested_output)
                 if not trial.resolve().is_relative_to(attempt.resolve()):
                     raise ValueError("Invalid optimizer rollout directory")
                 trial.mkdir(parents=True)
-                write_json(trial / "request.json", {"ids": ids, "state_sha256": state_digest(candidate)})
-                return evaluate(cfg, env, [by_id[i] for i in ids], Path(candidate), trial)
+                if (source is not None) != (mode == "source"):
+                    raise ValueError("Missing or unexpected Penguin source build")
+                request = {"ids": ids, "state_sha256": state_digest(candidate)}
+                if source:
+                    request["source"] = source
+                write_json(trial / "request.json", request)
+                selected = [by_id[i] for i in ids]
+                if source:
+                    with TargetEnvironment(cfg, source["image"], fixed["adapter_sha256"]) as target:
+                        return evaluate(cfg, target, selected, Path(candidate), trial, source=source)
+                return evaluate(cfg, env, selected, Path(candidate), trial)
 
             chosen = train(method=args.method, toolkit_checkout=Path(checkout).resolve(), target=cfg.target,
                            model={**optimizer_model.public, "api_key": optimizer_model.key},
                            target_model=cfg.model.public,
                            baseline=rows, initial_state=state, output=attempt / "optimizer",
-                           rollout=rollout, settings=settings)
+                           rollout=rollout, settings=settings, **source_options)
         digest = snapshot(Path(chosen), out / "state")
         saved = {"method": args.method, "initial_sha256": initial, "state_sha256": digest,
                  "logical_model": cfg.logical_model, "optimizer_model": optimizer_model.public,
@@ -339,6 +383,17 @@ def run_training(cfg, args):
             if result["state_sha256"] != digest:
                 raise ValueError("Optimizer receipt and exported State disagree")
             saved["host_provenance"] = result["host_provenance"]
+        if mode == "source":
+            if not receipt.is_file() or not result.get("source"):
+                raise ValueError("Missing selected Penguin build")
+            build = result["source"]
+            saved.update(harness_mode=mode, source=build)
+            artifact = receipt.parent / "sources" / build["sha256"]
+            destination = out / "source"
+            destination.mkdir(exist_ok=True)
+            for name in ("edits.json", "changes.diff", "source.Dockerfile", "build.json"):
+                shutil.copyfile(artifact / name, destination / name)
+            frozen_image(out, saved)
         write_json(out / "frozen.json", saved)
         return saved
 
@@ -355,6 +410,8 @@ def comparison(initial, frozen):
             for i in meta["ids"]:
                 row = read(root / "cases" / str(rep) / i / "result.json")
                 expected = (i, rep, meta["state_sha256"], meta["fixed"]["target"], meta["fixed"]["model"]["model"])
+                if row.get("penguin_source") != meta.get("source"):
+                    raise ValueError("Test measurement differs from the expected Penguin build")
                 if tuple(row[k] for k in ("id", "repeat", "state_sha256", "harness", "model")) != expected:
                     raise ValueError("Stored measurement disagrees with the test case, repeat, State or Target")
                 rows.append({k: row[k] for k in ("id", "repeat", *SCORE_FIELDS) if k in row})
@@ -372,4 +429,6 @@ def comparison(initial, frozen):
                  "optimizer_model": b.get("optimizer_model", b["fixed"]["model"]),
                  "judge": b["fixed"]["judge"], "split_sha256": b["fixed"]["split_sha256"],
                  "repeat": b["repeat"], "initial_sha256": a["state_sha256"], "frozen_sha256": b["state_sha256"]}
+    if "source" in b:
+        condition.update(harness_mode="source", source=b["source"])
     return {"condition": condition, "initial": s, "frozen": t, "gain_percentage_points": gain, "pairs": pairs}

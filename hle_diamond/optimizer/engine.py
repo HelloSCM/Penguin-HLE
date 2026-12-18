@@ -15,7 +15,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 PENGUIN_ADAPTER = HERE.parents[1] / "agents" / "penguin_agent"
 DEFAULT_IMAGE = "penguin-hle-optimizer:0.2.20"
-TRAINING_INPUTS = ("initial-state", "baseline", "training-request.json", "train-ids.json", "benchmark-training.md")
+TRAINING_INPUTS = ("initial-state", "initial-source", "baseline", "training-request.json", "train-ids.json", "benchmark-training.md")
 
 # The non-interactive runner has no terminal. Penguin can still ask a human
 # about command-policy hits, including calls forwarded from a nested subagent.

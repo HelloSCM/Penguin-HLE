@@ -7,6 +7,7 @@ import sys
 
 from .config import Experiment
 from .experiment import comparison, run_stage, run_training
+from .optimizer import METHODS
 from .runtime import write_json
 
 
@@ -22,7 +23,9 @@ def main(argv=None):
         sub.add_argument("--output", type=Path, required=True)
         if name == "train":
             sub.add_argument("--baseline", type=Path, required=True)
-            sub.add_argument("--method", choices=("skillopt", "skilladam", "rrsi"), required=True)
+            sub.add_argument("--method", choices=METHODS, required=True)
+            sub.add_argument("--rrsi-mode", choices=("state", "source"), help="Source requires a Penguin Target")
+            sub.add_argument("--source-checkout", type=Path, help="Penguin Git checkout containing v0.2.20")
             sub.add_argument("--iterations", type=int)
             sub.add_argument("--toolkit-checkout", type=Path)
         else:
@@ -48,12 +51,18 @@ def main(argv=None):
             summary = {k: result[k] for k in ("initial", "frozen", "gain_percentage_points")}
             summary.update(target=result["condition"]["target"], model=result["condition"]["model"]["model"],
                            method=result["condition"]["method"])
+            if "source" in result["condition"]:
+                summary.update(harness_mode="source", source_sha256=result["condition"]["source"]["sha256"])
             print(json.dumps(summary))
             return 0 if result["gain_percentage_points"] is not None else 2
         cfg = Experiment.load(args.config.resolve(), args.target, args.model, args.judge)
         if args.stage == "train":
             result = run_training(cfg, args)
-            print(json.dumps({"output": str(args.output), "state_sha256": result["state_sha256"]}))
+            summary = {"output": str(args.output), "state_sha256": result["state_sha256"]}
+            if "source" in result:
+                summary.update(harness_mode="source", source_sha256=result["source"]["sha256"],
+                               target_image=result["source"]["image"])
+            print(json.dumps(summary))
             return 0
         summary = run_stage(cfg, args)
         print(json.dumps(summary, ensure_ascii=False))

@@ -78,10 +78,15 @@
     "iterations": 1,
     "timeout": 3600,
     "toolkit_checkout": "../.vendor-cache/penguin-harness-rsi-platform",
+    "rsiagent_checkout": "../.vendor-cache/rsiagent-rsi-toolkit",
+    "rsiagent_revision": "5875050de89b97367da2cb26e24552c0a536f27f",
+    "rrsi_mode": "state",
+    "source_checkout": "../../penguin-harness",
     "toolkit_revision": "ff14cff615e3cb1ff9e6c833161cf7872f78607c",
     "parameters": {
       "skillopt": {},
       "skilladam": {},
+      "rsiagent": {},
       "rrsi": {}
     }
   }

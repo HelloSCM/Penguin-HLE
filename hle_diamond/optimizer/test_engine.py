@@ -35,13 +35,13 @@ class PenguinLauncherTest(unittest.TestCase):
     def test_training_inputs_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ("initial-state", "baseline", "candidate", "records"):
+            for name in ("initial-state", "initial-source", "source", "baseline", "candidate", "records"):
                 (root / name).mkdir()
             for name in ("train-ids.json", "training-request.json", "benchmark-training.md"):
                 (root / name).touch()
             modes = {target: mode for _, target, mode in _workspace_mounts(root)}
             self.assertEqual(modes, {
-                "/work": "rw", "/work/initial-state": "ro", "/work/baseline": "ro",
+                "/work": "rw", "/work/initial-state": "ro", "/work/initial-source": "ro", "/work/baseline": "ro",
                 "/work/train-ids.json": "ro", "/work/training-request.json": "ro",
                 "/work/benchmark-training.md": "ro",
             })

@@ -17,6 +17,7 @@ from agents.agent_state import state_digest
 from .config import Experiment
 from .egress import policy_digest
 from .optimizer.tokens import policy_tokens
+from .optimizer.source import frozen_image
 from .runtime import AGENTS, TargetEnvironment, adapter_digest, image_id, write_json
 
 
@@ -122,6 +123,7 @@ class HLEDiamondAgent(BaseAgent):
                            "timeout": self.timeout}
                 if any(self.frozen["fixed"].get(k) != value for k, value in current.items()):
                     raise ValueError("Frozen State uses a different image, adapter, network policy or deadline")
+                image = await asyncio.to_thread(frozen_image, self.options.trained, self.frozen)
             sandbox = TargetEnvironment(self.experiment, image, adapter)
 
             def execute():
@@ -142,12 +144,16 @@ class HLEDiamondAgent(BaseAgent):
             with (self.logs_dir / "trace.jsonl").open("w", encoding="utf-8") as stream:
                 for event in trace:
                     stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+            if self.frozen and "source" in self.frozen:
+                result["penguin_source"] = self.frozen["source"]
             write_json(self.logs_dir / "result.json", result)
             context.metadata = {key: result.get(key) for key in
                                 ("harness", "model", "protocol", "thinking", "status", "error_type", "cli_version",
                                  "executable", "image_count", "state_sha256", "usage", "egress", "metadata")}
             context.metadata["logical_model"] = self.logical_model
             context.metadata["target_model"] = self.profile.public
+            if "penguin_source" in result:
+                context.metadata["penguin_source"] = result["penguin_source"]
             if result.get("error_type") == "AgentTimeoutError":
                 raise AgentTimeoutError(result["error"])
             if result["status"] != "completed":

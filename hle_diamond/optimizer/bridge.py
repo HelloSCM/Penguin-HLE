@@ -13,6 +13,7 @@ import threading
 from agents.agent_state import state_digest
 
 from .client import pack_state
+from .rsiagent import verify_waves
 from .rrsi import matrix, verify_report
 from .tokens import policy_tokens
 
@@ -72,13 +73,16 @@ def check_edit_scope(files, original, slot, rrsi):
 
 class Bridge:
     def __init__(self, output, initial_state, slot, method, ids, target, model, settings, iterations, rollout,
-                 credential=None, model_profile=None, optimizer_profile=None):
+                 credential=None, model_profile=None, optimizer_profile=None, sources=None):
         self.output = output
         self.states = output / "states"
         self.states.mkdir()
         self.measurements = output / "measurements"
         self.measurements.mkdir()
         self.original = pack_state(initial_state)
+        self.initial_digest = state_digest(initial_state)
+        self.sources = sources
+        self.selected_source = None
         self.slot = slot
         self.method = method
         self.ids = set(ids)
@@ -161,18 +165,23 @@ class Bridge:
             return self.metrics(message["receipts"])
         if message.get("action") not in ("rollout", "freeze"):
             raise ValueError("Unknown bridge action")
+        if not self.sources and "source" in message:
+            raise ValueError("State mode cannot submit source edits")
         digest, state = self.snapshot(message["state"])
         if message["action"] == "freeze":
-            return self.freeze(digest, state, message["report"])
+            source = self.sources.resolve(message.get("source"), freeze=True) if self.sources else None
+            return self.freeze(digest, state, message["report"], source)
         ids = message["ids"]
         if (not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i in self.ids for i in ids)
                 or len(ids) != len(set(ids))):
             raise ValueError("Use distinct IDs from the authorized training set")
+        source = self.sources.resolve(message.get("source")) if self.sources else None
+        variant = {"source": source} if source else {}
         receipt = f"r{len(self.receipts) + 1:05d}"
         runs = self.measurements / receipt
         runs.mkdir()
         try:
-            raw = self.rollout(state, ids, runs / "target")
+            raw = self.rollout(state, ids, runs / "target", **variant)
             rows = feedback(raw, ids, digest, self.target, self.model, self.model_profile)
         except Exception as err:
             # The exception can contain private verifier paths or provider diagnostics.
@@ -181,14 +190,14 @@ class Bridge:
         if state_digest(state) != digest:
             self.error = RuntimeError("Target modified a frozen candidate State")
             raise self.error
-        record = {"receipt": receipt, "state_sha256": digest, "rows": rows}
+        record = {"receipt": receipt, "state_sha256": digest, "rows": rows, **variant}
         write_json(runs / "measurement.json", record)
         for row in rows:
             if row.get("executable"):
                 self.executables.add(row["executable"])
             if row.get("cli_version"):
                 self.cli_versions.add(row["cli_version"])
-        self.receipts[receipt] = {"digest": digest, "ids": ids,
+        self.receipts[receipt] = {"digest": digest, "ids": ids, **variant,
                                   "graded": [r["id"] for r in rows if r["score"] is not None],
                                   "trials": [(r["id"], r["score"], r["policy_tokens"]) for r in rows]}
         return record
@@ -205,14 +214,14 @@ class Bridge:
         self.matrices[ref] = result
         return result
 
-    def freeze(self, digest, state, report):
+    def freeze(self, digest, state, report, source=None):
         if not (state / "skills" / self.slot / "SKILL.md").is_file():
             raise ValueError("Frozen State must contain the learned Skill")
         if self.method == "rrsi" and not (state / "AGENTS.md").is_file():
             raise ValueError("RRSI State needs its AGENTS.md reader")
         measured, graded = set(), set()
         for value in self.receipts.values():
-            if value["digest"] == digest:
+            if value["digest"] == digest and value.get("source") == source:
                 measured.update(value["ids"])
                 graded.update(value["graded"])
         if measured != self.ids:
@@ -243,12 +252,19 @@ class Bridge:
             if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in self.receipts for ref in refs):
                 raise ValueError("Selection evidence must refer to actual training receipts")
         if self.method == "rrsi":
-            h0 = verify_report(report, self.matrices, self.receipts, digest)
+            h0 = verify_report(report, self.matrices, self.receipts, digest, source)
             if not (self.states / h0 / "skills/rrsi-harness/SKILL.md").is_file():
                 raise ValueError("RRSI calibration must measure the initialized H_0")
+        if self.method == "rsiagent":
+            if not (state / "skills" / self.slot / "SKILL.md").read_text().strip():
+                raise ValueError("RSIAgent memory must be nonempty")
+            verify_waves(decisions, self.receipts, self.ids, self.initial_digest, digest)
         self.selected = digest
+        self.selected_source = source
         result = {"receipt": "freeze", "state_sha256": digest, "host_provenance": self.provenance(),
                   "report_source": "optimizer", "report": report}
+        if source:
+            result["source"] = source
         write_json(self.output / "decision.json", result)
         return result
 

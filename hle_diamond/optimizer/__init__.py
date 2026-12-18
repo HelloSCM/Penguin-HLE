@@ -9,10 +9,18 @@ import tempfile
 
 from agents.agent_state import state_digest
 
+from . import rsiagent
 from .bridge import Bridge, SocketBridge, feedback, public_route, write_json
 
 TOOLKIT_REVISION = "ff14cff615e3cb1ff9e6c833161cf7872f78607c"
-METHODS = ("skillopt", "skilladam", "rrsi")
+METHODS = ("skillopt", "skilladam", "rrsi", "rsiagent")
+
+
+def check_mode(method, mode, target):
+    if mode not in ("source", "state"):
+        raise ValueError("Invalid RRSI mode")
+    if mode == "source" and (method != "rrsi" or target != "penguin"):
+        raise ValueError("RRSI Source requires --method rrsi --target penguin")
 
 
 def stage_toolkit(checkout, method, revision, destination):
@@ -21,6 +29,10 @@ def stage_toolkit(checkout, method, revision, destination):
         raise ValueError("Use a full Git commit for toolkit_revision")
     name = f"{method}-rsi-toolkit"
     prefix = f"plugins/{name}/skills/{name}/"
+    required = {"SKILL.md", "references/training.md"}
+    if method == "rsiagent":
+        prefix = "skills/rsiagent/"
+        required = {"SKILL.md", "scripts/rsi.py", "scripts/practice_journal.py"}
     git = ["git", "-C", str(checkout)]
     listing = subprocess.run([*git, "ls-tree", "-r", "-z", revision, "--", prefix],
                              check=True, capture_output=True).stdout
@@ -38,24 +50,47 @@ def stage_toolkit(checkout, method, revision, destination):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         hashes[name] = hashlib.sha256(content).hexdigest()
-    if not {"SKILL.md", "references/training.md"}.issubset(hashes):
+    if not required.issubset(hashes):
         raise ValueError(f"Missing {method} instructions at {revision} in {checkout}")
     return hashes
 
 
-def make_brief(method, slot, iterations):
+def make_brief(method, slot, iterations, mode="state"):
+    guide = "/toolkit/SKILL.md" if method == "rsiagent" else "/toolkit/references/training.md"
+    source = " --source /work/source" if mode == "source" else ""
+    validate = ("Always remeasure the complete train set after deep practice." if method == "rsiagent"
+                else "Measure all missing train IDs for the selected version. Reuse valid observations.")
+    scope = "The fixed Target adapter loads the working Skill. Preserve AGENTS.md."
+    if method == "rrsi":
+        scope = """Follow references/initialization.md to create the rrsi-harness slot
+and AGENTS.md reader. Measure and calibrate the initialized H_0 separately
+from the plain baseline. The CLI source is fixed in State mode."""
+        if mode == "source":
+            scope += """
+This run uses Source mode. /work/initial-source holds the release TypeScript
+files, /work/source is your writable copy. Edit or add .ts files only in the
+supplied runtime directories. No deletions, generated files or build edits.
+Record the component mapping, Critic verdicts and liveness checks. Use
+--source on the bridge (never pass it to penguin itself). Supply the exact
+matching tree on every rollout and freeze. Start H_0 unchanged. Keep each
+variant separate and copy both State and source from its incumbent. The host
+builds screened edits offline, launches the recorded CLI in an isolated
+Target image, and binds receipts to State plus build. A failed build has no
+measurement. Never substitute the installed Optimizer CLI. See source_build
+in training-request.json for the pinned revision, entry and starting image."""
+    budget = {"rrsi": "rounds", "skillopt": "epochs", "skilladam": "proposal iterations",
+              "rsiagent": "broad and deep exploration cycles"}[method]
     brief = f"""# HLE-Diamond training contract
 
 You are the persistent Penguin Optimizer for {method}. In this stage follow the
-original /toolkit/references/training.md and its method-specific references.
+original {guide} and its method-specific references.
 The host has performed the Organizer and benchmark setup. Train for exactly
-{iterations} configured epochs (SkillOpt), proposal iterations (SkillAdam) or
-rounds (RRSI). Read /work/training-request.json for the fixed model, train
+{iterations} {budget}. Read /work/training-request.json for the fixed model, train
 IDs, parameters and paths. Current and candidate solving belongs to the
 configured Target CLI. To make a new measurement dispatch this command with
 Penguin's shell tool and wait for completion:
 
-    python3 /opt/target-rollout.py rollout --state /work/candidate --id TRAIN_ID --out /work/run-001.json
+    python3 /opt/target-rollout.py rollout --state /work/candidate{source} --id TRAIN_ID --out /work/run-001.json
 
 Use repeated --id arguments or --ids /work/train-ids.json (JSON array) for a
 batch. Each returned JSON has a host-issued receipt ID, candidate digest, and
@@ -73,20 +108,14 @@ records and apply the method's own missing-data rule during aggregation.
 The Organizer provides the immutable /work/initial-state and a writable
 copy at /work/candidate. Start subsequent candidates as complete copies of
 their parent portable State. Write the learned Skill under
-skills/{slot}/, keep method memory/answers/proposals/receipts outside the
-State, and retain native training artifacts under /work/records. For RRSI
-follow references/initialization.md to create the rrsi-harness slot and reader
-in AGENTS.md. The requested mode is State only. Source, CLI and policy are
-fixed. A plain baseline does not include RRSI's initialized H_0:
-measure and calibrate H_0 as specified. For SkillOpt and SkillAdam the
-fixed Target adapter loads the working Skill, preserving AGENTS.md.
+skills/{slot}/, keep private notes/answers/proposals/receipts outside the
+State, and retain native training artifacts under /work/records. {scope}
 Use all authorized train IDs for selection, equal case weights, mean binary
 reward. The test phase is run by the host after freeze.
 
 Export the Toolkit's selected complete State (SkillOpt best accepted,
-SkillAdam last retained, or RRSI incumbent) and its real measurements.
-If some final train IDs have not been measured with that State, run the
-missing IDs; reuse existing valid observations for the others. Write the
+SkillAdam last retained, RSIAgent frozen memory, or RRSI incumbent) and its real measurements.
+{validate} Write the
 method's analysis, proposals, iteration evidence, selected/rejected versions
 and selection decisions under /work/records. After finishing, write a summary
 JSON file containing "method": "{method}" and "decisions": one object per
@@ -95,7 +124,7 @@ numbered epoch/iteration/round, with "iteration" (one-based), "reason", and
 RRSI follow the matrix scoring instructions below. Submit the
 summary and the retained State before exiting:
 
-    python3 /opt/target-rollout.py freeze --state /work/retained --report /work/report.json --out /work/frozen.json
+    python3 /opt/target-rollout.py freeze --state /work/retained{source} --report /work/report.json --out /work/frozen.json
 
 The host verifies that the State was dispatched through the selected Target
 and that the evidence exists. Each rollout includes the actual Target harness,
@@ -136,16 +165,20 @@ or null as supplied by the host. Use the previous round's selected matrix
 as the next incumbent. For the top-level "calibration" list use the three
 chronological matrix IDs (mNNNNN). Freeze the State of the last selected matrix.
 """
+    if method == "rsiagent":
+        brief += rsiagent.instructions(slot)
     return brief
 
 
 def train(*, method, toolkit_checkout, model, target, baseline, initial_state, output, rollout, settings,
-          target_model=None):
+          target_model=None, source_checkout=None, target_image=None):
     """Train with Penguin's model route and collect rollouts on the Target's route."""
     from .engine import run_penguin
 
     if method not in METHODS:
         raise ValueError(f"Unknown Penguin RSI Toolkit {method}")
+    mode = settings.get("rrsi_mode", "state")
+    check_mode(method, mode, target)
     optimizer_route = public_route(model)
     target_route = public_route(target_model) if target_model is not None else optimizer_route
     if target_route.get("model") != model["model"] or target_route.get("thinking") != model.get("thinking"):
@@ -157,8 +190,9 @@ def train(*, method, toolkit_checkout, model, target, baseline, initial_state, o
     run.mkdir()
     workspace = run / "workspace"
     workspace.mkdir()
-    toolkit = run / "toolkits" / f"{method}-rsi-toolkit"
-    revision = settings.get("toolkit_revision", TOOLKIT_REVISION)
+    toolkit = run / "toolkits" / ("rsiagent" if method == "rsiagent" else f"{method}-rsi-toolkit")
+    default_revision = rsiagent.REVISION if method == "rsiagent" else TOOLKIT_REVISION
+    revision = settings.get("toolkit_revision", default_revision)
     hashes = stage_toolkit(Path(toolkit_checkout), method, revision, toolkit)
     iterations = settings.get("iterations")
     if type(iterations) is not int or iterations < (1 if method != "skilladam" else 0):
@@ -196,7 +230,7 @@ def train(*, method, toolkit_checkout, model, target, baseline, initial_state, o
     write_json(workspace / "train-ids.json", ids)
     spec = {
         "method": method, "optimizer_harness": "penguin", "target_harness": target,
-        "harness_mode": "state", "model": optimizer_route, "target_model": target_route,
+        "harness_mode": mode, "model": optimizer_route, "target_model": target_route,
         "iterations": iterations, "parameters": parameters, "train_ids": ids,
         "initial_state_sha256": digest, "editable_skill": f"skills/{slot}",
         "initial_state": "/work/initial-state",
@@ -204,16 +238,25 @@ def train(*, method, toolkit_checkout, model, target, baseline, initial_state, o
         "baseline": "/work/baseline", "selection_source": "train_all",
         "toolkit_revision": revision, "toolkit_sha256": hashes,
     }
+    credential = model.get("api_key") or os.environ.get(model.get("api_key_env", ""))
+    sources = None
+    if mode == "source":
+        from .source import SourceBuilds
+        if not source_checkout or not target_image:
+            raise ValueError("Source mode requires a Penguin checkout and fixed Target image")
+        sources = SourceBuilds(source_checkout, run, target_image, credential)
+        spec.update(SOURCE="/work/source", initial_source="/work/initial-source", source_build=sources.initial)
     write_json(workspace / "training-request.json", spec)
     write_json(run / "request.json", spec)
-    brief = make_brief(method, slot, iterations)
+    brief = make_brief(method, slot, iterations, mode)
     (workspace / "benchmark-training.md").write_text(brief)
     (toolkit / "benchmark-training.md").write_text(brief)
     bridge = Bridge(run, initial, slot, method, ids, target, target_route["model"], parameters, iterations, rollout,
-                    credential=model.get("api_key") or os.environ.get(model.get("api_key_env", "")),
+                    credential=credential, sources=sources,
                     model_profile=target_route, optimizer_profile=optimizer_route)
+    guide = "/toolkit/SKILL.md" if method == "rsiagent" else "/toolkit/references/training.md"
     prompt = ("Run the training stage now in this continuing Penguin Session. Read "
-              "/work/training-request.json, /toolkit/references/training.md, and "
+              f"/work/training-request.json, {guide}, and "
               "/work/benchmark-training.md. Use the benchmark dispatch and freeze commands. "
               "Keep a complete learning record. The Organizer will handle held-out evaluation.")
     with tempfile.TemporaryDirectory(prefix="hle-bridge-") as sockdir:
@@ -230,5 +273,6 @@ def train(*, method, toolkit_checkout, model, target, baseline, initial_state, o
     write_json(run / "result.json", {"state_sha256": bridge.selected, "method": method,
                                      "target": target, "model": model["model"],
                                      "host_provenance": bridge.provenance(),
-                                     "toolkit_revision": revision})
+                                     "toolkit_revision": revision, "harness_mode": mode,
+                                     **({"source": bridge.selected_source} if sources else {})})
     return frozen
